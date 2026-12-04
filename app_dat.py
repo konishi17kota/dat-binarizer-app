@@ -14,6 +14,9 @@ import re
 import zipfile
 import gc
 
+st.set_page_config(page_title=".dat 二値化・解析システム", layout="wide")
+
+
 # =========================================================
 #  0. パスワード認証 (必要に応じて secrets.toml で設定)
 # =========================================================
@@ -86,6 +89,30 @@ def parse_dat_file(file_bytes: bytes) -> np.ndarray:
     grid = np.zeros((H, W), dtype=np.float32)
     grid[ys, xs] = vals
     return grid
+
+
+# =========================================================
+#  2.5 Raw データ → TIFF バイナリ変換
+# =========================================================
+def convert_raw_to_tiff_bytes(raw_grid: np.ndarray, bit_depth: str = "32-bit float（生値保持・ImageJ推奨）") -> bytes:
+    buf = io.BytesIO()
+    if bit_depth.startswith("32-bit"):
+        img = Image.fromarray(raw_grid.astype(np.float32), mode="F")
+    else:
+        v_min = float(raw_grid.min())
+        v_max = float(raw_grid.max())
+        if v_max - v_min > 1e-7:
+            norm = (raw_grid - v_min) / (v_max - v_min)
+        else:
+            norm = np.zeros_like(raw_grid, dtype=np.float32)
+
+        if bit_depth.startswith("16-bit"):
+            img = Image.fromarray(np.round(norm * 65535).astype(np.uint16))
+        else:
+            img = Image.fromarray(np.round(norm * 255).astype(np.uint8))
+
+    img.save(buf, format="TIFF")
+    return buf.getvalue()
 
 
 # =========================================================
@@ -185,23 +212,31 @@ def generate_dat_pdf_report(records, img_dict):
 # =========================================================
 #  5. Streamlit UI
 # =========================================================
-st.set_page_config(page_title=".dat 二値化・解析システム", layout="wide")
-
 st.title("🧪 .dat グリッドデータ 一括二値化・q値解析システム")
-st.caption("x y value 形式の .dat データを読み込み、DoGフィルタ＋閾値処理で二値化画像を自動生成します。")
+st.caption("x y value 形式の .dat データを読み込み、DoGフィルタ＋閾値処理で二値化画像・Raw TIFF画像を自動生成します。")
 
-# サイドバー：ファイル名設定
-st.sidebar.header("🏷️ 出力ファイル名設定")
+# サイドバー：ファイル名・出力形式設定
+st.sidebar.header("🏷️ 出力設定")
 p_prefix = st.sidebar.text_input(
     "ファイル名の接頭辞 (Prefix)",
     value="",
     placeholder="例: Exp01_ (空欄なら付与しません)",
-    help="設定すると出力画像名が「[設定した文字]phi00XX_binary_mask.png」になります。"
+    help="設定すると出力画像名が「[設定した文字]phi00XX_binary_mask.png / _raw.tif」になります。"
 )
-# 接頭辞の末尾アンダースコアなどの扱いを整える
 prefix_str = p_prefix.strip()
 if prefix_str and not prefix_str.endswith(("_", "-")):
     prefix_str += "_"
+
+p_tiff_depth = st.sidebar.selectbox(
+    "Raw TIFF のビット深度",
+    [
+        "32-bit float（生値保持・ImageJ推奨）",
+        "16-bit uint（最小-最大正規化）",
+        "8-bit uint（最小-最大正規化・一般ビューア向け）"
+    ],
+    index=0,
+    help="32-bit float は .dat の数値をそのまま保持します。OS標準のプレビューで確認したい場合は 8-bit または 16-bit を選択してください。"
+)
 
 st.sidebar.markdown("---")
 
@@ -226,6 +261,7 @@ uploaded_files = st.file_uploader(
 if uploaded_files:
     records = []
     zip_images = []
+    zip_raw_images = []
     cache_images = {}
 
     st.subheader(f"📁 アップロード済み: {len(uploaded_files)} ファイル")
@@ -262,13 +298,15 @@ if uploaded_files:
         area_frac = round((mask_pixels / total_pixels) * 100, 3) if total_pixels > 0 else 0.0
         q_val = calculate_q_value(bw_mask)
 
-        # ★ 出力ファイル名を作成（接頭辞を反映）
+        # 出力ファイル名を作成（接頭辞を反映）
         out_png_name = f"{prefix_str}{base_name}_binary_mask.png"
+        out_raw_tif_name = f"{prefix_str}{base_name}_raw.tif"
 
         # レコード蓄積
         records.append({
             "Filename": f.name,
             "Output_Name": out_png_name,
+            "Raw_TIF_Name": out_raw_tif_name,
             "Grid_Size": f"{W}x{H}",
             "Total_Pixels": total_pixels,
             "Positive_Pixels": mask_pixels,
@@ -280,14 +318,21 @@ if uploaded_files:
             "Mean_Value": round(float(raw_grid.mean()), 4)
         })
 
-        # PNG バイナリ生成
+        # 二値化マスク PNG バイナリ生成
         buf_mask = io.BytesIO()
         Image.fromarray((bw_mask.astype(np.uint8) * 255)).save(buf_mask, format="PNG")
         mask_bytes = buf_mask.getvalue()
 
+        # Raw 画像 TIFF バイナリ生成
+        raw_tif_bytes = convert_raw_to_tiff_bytes(raw_grid, bit_depth=p_tiff_depth)
+
         zip_images.append({
             "filename": out_png_name,
             "data": mask_bytes
+        })
+        zip_raw_images.append({
+            "filename": out_raw_tif_name,
+            "data": raw_tif_bytes
         })
 
         cache_images[f.name] = {
@@ -295,78 +340,106 @@ if uploaded_files:
             "dog": dog_norm,
             "mask": bw_mask,
             "mask_bytes": mask_bytes,
-            "out_png_name": out_png_name
+            "out_png_name": out_png_name,
+            "raw_tif_bytes": raw_tif_bytes,
+            "out_raw_tif_name": out_raw_tif_name
         }
 
         progress_bar.progress((idx + 1) / len(uploaded_files))
 
-    # --- プレビュー表示 ---
-    st.markdown("---")
-    st.subheader("👁️ プレビュー表示")
-    file_options = [r["Filename"] for r in records]
-    selected_view = st.selectbox("プレビューするファイルを選択", file_options)
+    if records:
+        # --- プレビュー表示 ---
+        st.markdown("---")
+        st.subheader("👁️ プレビュー表示")
+        file_options = [r["Filename"] for r in records]
+        selected_view = st.selectbox("プレビューするファイルを選択", file_options)
 
-    if selected_view:
-        sel_rec = next(r for r in records if r["Filename"] == selected_view)
-        sel_imgs = cache_images[selected_view]
+        if selected_view:
+            sel_rec = next(r for r in records if r["Filename"] == selected_view)
+            sel_imgs = cache_images[selected_view]
 
-        p_col1, p_col2, p_col3 = st.columns(3)
-        raw_disp = (sel_imgs["raw"] - sel_imgs["raw"].min()) / (sel_imgs["raw"].max() - sel_imgs["raw"].min() + 1e-7)
+            p_col1, p_col2, p_col3 = st.columns(3)
+            raw_disp = (sel_imgs["raw"] - sel_imgs["raw"].min()) / (sel_imgs["raw"].max() - sel_imgs["raw"].min() + 1e-7)
 
-        p_col1.image(raw_disp, caption=f"元データ ({sel_rec['Grid_Size']})", use_container_width=True)
-        p_col2.image(sel_imgs["dog"], caption="DoG フィルタ後", use_container_width=True)
-        p_col3.image(sel_imgs["mask"].astype(np.uint8) * 255, caption=f"二値化マスク (面積分率: {sel_rec['Area_Fraction(%)']}%)", use_container_width=True)
+            p_col1.image(raw_disp, caption=f"元データ ({sel_rec['Grid_Size']})", use_container_width=True)
+            p_col2.image(sel_imgs["dog"], caption="DoG フィルタ後", use_container_width=True)
+            p_col3.image(sel_imgs["mask"].astype(np.uint8) * 255, caption=f"二値化マスク (面積分率: {sel_rec['Area_Fraction(%)']}%)", use_container_width=True)
 
-        st.download_button(
-            label=f"📥 「{sel_imgs['out_png_name']}」を単体保存",
-            data=sel_imgs["mask_bytes"],
-            file_name=sel_imgs["out_png_name"],
-            mime="image/png"
-        )
-
-    # --- 累積解析テーブル ＆ ダウンロード ---
-    st.markdown("---")
-    st.subheader("📋 一括解析結果テーブル")
-    df_results = pd.DataFrame(records)
-    st.dataframe(df_results, use_container_width=True)
-
-    csv_bytes = df_results.to_csv(index=False).encode("utf-8_sig")
-
-    zip_buf = io.BytesIO()
-    with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for item in zip_images:
-            zf.writestr(item["filename"], item["data"])
-    zip_bytes = zip_buf.getvalue()
-
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        st.download_button(
-            label="📊 解析CSVをダウンロード",
-            data=csv_bytes,
-            file_name=f"{prefix_str}dat_binarization_results.csv",
-            mime="text/csv",
-            type="primary",
-            use_container_width=True
-        )
-    with c2:
-        st.download_button(
-            label=f"📦 二値化マスク画像一括ZIP保存 ({len(zip_images)} 枚)",
-            data=zip_bytes,
-            file_name=f"{prefix_str}dat_binary_masks.zip",
-            mime="application/zip",
-            use_container_width=True
-        )
-    with c3:
-        if st.button("📄 全ファイルの画像PDFレポートを生成", use_container_width=True):
-            with st.spinner("PDFレポートを生成中..."):
-                pdf_data = generate_dat_pdf_report(records, cache_images)
+            dl_col1, dl_col2 = st.columns(2)
+            with dl_col1:
                 st.download_button(
-                    label=f"⬇️ クリックしてPDFを保存 ({len(records)} ページ)",
-                    data=pdf_data,
-                    file_name=f"{prefix_str}dat_analysis_report.pdf",
-                    mime="application/pdf",
-                    type="primary",
+                    label=f"📥 Raw TIFF「{sel_imgs['out_raw_tif_name']}」を単体保存",
+                    data=sel_imgs["raw_tif_bytes"],
+                    file_name=sel_imgs["out_raw_tif_name"],
+                    mime="image/tiff",
                     use_container_width=True
                 )
+            with dl_col2:
+                st.download_button(
+                    label=f"📥 二値化マスク「{sel_imgs['out_png_name']}」を単体保存",
+                    data=sel_imgs["mask_bytes"],
+                    file_name=sel_imgs["out_png_name"],
+                    mime="image/png",
+                    use_container_width=True
+                )
+
+        # --- 累積解析テーブル ＆ ダウンロード ---
+        st.markdown("---")
+        st.subheader("📋 一括解析結果テーブル")
+        df_results = pd.DataFrame(records)
+        st.dataframe(df_results, use_container_width=True)
+
+        csv_bytes = df_results.to_csv(index=False).encode("utf-8_sig")
+
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in zip_images:
+                zf.writestr(item["filename"], item["data"])
+        zip_bytes = zip_buf.getvalue()
+
+        zip_raw_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_raw_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in zip_raw_images:
+                zf.writestr(item["filename"], item["data"])
+        zip_raw_bytes = zip_raw_buf.getvalue()
+
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            st.download_button(
+                label="📊 解析CSVをダウンロード",
+                data=csv_bytes,
+                file_name=f"{prefix_str}dat_binarization_results.csv",
+                mime="text/csv",
+                type="primary",
+                use_container_width=True
+            )
+        with c2:
+            st.download_button(
+                label=f"🖼️ Raw TIFF 一括ZIP保存 ({len(zip_raw_images)} 枚)",
+                data=zip_raw_bytes,
+                file_name=f"{prefix_str}dat_raw_images.zip",
+                mime="application/zip",
+                use_container_width=True
+            )
+        with c3:
+            st.download_button(
+                label=f"📦 二値化マスク 一括ZIP保存 ({len(zip_images)} 枚)",
+                data=zip_bytes,
+                file_name=f"{prefix_str}dat_binary_masks.zip",
+                mime="application/zip",
+                use_container_width=True
+            )
+        with c4:
+            if st.button("📄 全ファイルの画像PDFレポートを生成", use_container_width=True):
+                with st.spinner("PDFレポートを生成中..."):
+                    pdf_data = generate_dat_pdf_report(records, cache_images)
+                    st.download_button(
+                        label=f"⬇️ クリックしてPDFを保存 ({len(records)} ページ)",
+                        data=pdf_data,
+                        file_name=f"{prefix_str}dat_analysis_report.pdf",
+                        mime="application/pdf",
+                        type="primary",
+                        use_container_width=True
+                    )
 else:
     st.info("上のエリアに複数の .dat ファイルをドラッグ＆ドロップすると、自動で全件解析が実行されます。")
